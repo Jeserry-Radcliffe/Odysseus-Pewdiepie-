@@ -260,7 +260,56 @@ class MemoryManager:
                 changed = True
         if changed:
             self.save(entries)
-    
+
+    # Category floors for decay — importance never drops below these values.
+    _DECAY_FLOOR: dict = {
+        "identity":   0.80,
+        "preference": 0.70,
+        "goal":       0.70,
+        "project":    0.60,
+        "contact":    0.60,
+        "task":       0.55,
+        "fact":       0.50,
+    }
+    _DECAY_FACTOR = 0.995    # multiplier per idle hour
+    _DECAY_IDLE_HOURS = 24   # only decay entries idle longer than this
+
+    def decay_unused(self) -> int:
+        """Reduce importance of memories not used recently.
+
+        Applies _DECAY_FACTOR per idle hour for entries unused longer than
+        _DECAY_IDLE_HOURS. Importance never falls below the category floor.
+        Pinned entries are skipped. Returns the number of entries modified.
+        """
+        entries = self.load_all()
+        now = int(time.time())
+        idle_threshold_s = self._DECAY_IDLE_HOURS * 3600
+        changed = 0
+
+        for e in entries:
+            if e.get("pinned"):
+                continue
+            last_used = int(e.get("last_used_at") or e.get("timestamp", now))
+            idle_s = now - last_used
+            if idle_s < idle_threshold_s:
+                continue
+
+            idle_hours = idle_s / 3600
+            current = float(e.get("importance", 0.5))
+            floor = self._DECAY_FLOOR.get(e.get("category", "fact"), 0.5)
+            if current <= floor:
+                continue
+
+            decayed = current * (self._DECAY_FACTOR ** idle_hours)
+            new_imp = round(max(floor, decayed), 4)
+            if new_imp != current:
+                e["importance"] = new_imp
+                changed += 1
+
+        if changed:
+            self.save(entries)
+        return changed
+
     def find_duplicates(self, text: str, entries: List[Dict] = None) -> List[Dict]:
         """Find duplicate memory entries based on text content."""
         if entries is None:
