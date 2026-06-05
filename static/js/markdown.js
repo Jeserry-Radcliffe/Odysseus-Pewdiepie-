@@ -690,11 +690,13 @@ export function mdToHtml(src, opts) {
   s = s.replace(/^(\d+)\. (.*)$/gm, '<oli>$2</oli>');
   s = s.replace(/(?:^|\n)(<oli>[\s\S]*?)(?=\n(?!<oli>)|$)/g, m => `<ol>${m.trim().replace(/<\/?oli>/g, (t) => t === '<oli>' ? '<li>' : '</li>')}</ol>`);
 
-  // GitHub-style task lists ( - [ ] / - [x] ) → interactive checkboxes.
-  // Must run BEFORE the plain unordered-list pass so the "[ ]" box isn't
-  // treated as item text. `data-task-index` is the 0-based ordinal among task
-  // lines in the document and must match core/notes_markdown.parse_task_lines
-  // so toggle-by-index means the same thing on the server.
+  // GitHub-style task lists ( - [ ] / - [x] ) → interactive checkboxes. This is
+  // the single task-list renderer: plan-mode checklists render through it too
+  // (the older plan-mode `.task-item` pass folded into this one on merge).
+  // Must run BEFORE the plain unordered-list pass so the "[ ]" box isn't treated
+  // as item text. `data-task-index` is the 0-based ordinal among task lines and
+  // must match core/notes_markdown.parse_task_lines so toggle-by-index means the
+  // same thing on the server.
   {
     let _taskIdx = 0;
     // NOTE: the space before the text capture is `[ \t]?`, NOT `\s?` — `\s`
@@ -719,10 +721,10 @@ export function mdToHtml(src, opts) {
         .replace(/<\/tli>/g, '</li>')}</ul>`);
   }
 
-  // Unordered lists
+  // Unordered lists. <uli> may carry attributes, preserved as <li ...>.
   s = s.replace(/^(?:- |\* )(.*)$/gm, '<uli>$1</uli>');
-  s = s.replace(/(^|\n)((?:<uli>[^\n]*<\/uli>(?:\n|$))+)/g, (_, prefix, block) =>
-    `${prefix}<ul>${block.trim().replace(/<\/?uli>/g, (t) => t === '<uli>' ? '<li>' : '</li>')}</ul>`);
+  s = s.replace(/(^|\n)((?:<uli\b[^>]*>[^\n]*<\/uli>(?:\n|$))+)/g, (_, prefix, block) =>
+    `${prefix}<ul>${block.trim().replace(/<uli\b([^>]*)>/g, '<li$1>').replace(/<\/uli>/g, '</li>')}</ul>`);
 
   // Blockquotes
   s = s.replace(/^&gt; (.*)$/gm, '<bq>$1</bq>');
@@ -730,7 +732,10 @@ export function mdToHtml(src, opts) {
     `<blockquote>${m.trim().replace(/<\/?bq>/g, (t) => t === '<bq>' ? '<p>' : '</p>')}</blockquote>`);
 
   // Paragraphs - but NOT for code block placeholders or allowed HTML
-  s = s.replace(/^(?!<h\d|<ul|<ol|<li|<oli|<pre>|<blockquote>|<bq>|<hr>|___CODE_BLOCK_|___ALLOWED_HTML_|___MATH_BLOCK_|___MERMAID_BLOCK_)([^\n]+)$/gm, '<p>$1</p>');
+  // Union of both lists' negative-lookahead: prefix forms (`<ul`, `<ol`, `<li`)
+  // cover the classed wrappers (`<ul class="md-tasklist">`, `<li class="md-task">`)
+  // and `</li>` from dev's list change.
+  s = s.replace(/^(?!<h\d|<ul|<ol|<li|<oli|<\/li>|<pre>|<blockquote>|<bq>|<hr>|___CODE_BLOCK_|___ALLOWED_HTML_|___MATH_BLOCK_|___MERMAID_BLOCK_)([^\n]+)$/gm, '<p>$1</p>');
 
   // Line breaks within paragraphs
   s = s.replace(/<p>([\s\S]*?)<\/p>/g, (match, content) => {
