@@ -89,6 +89,7 @@ def _validate_caldav_host(host: str) -> None:
         try:
             infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
         except socket.gaierror:
+            logger.debug(f"CalDAV host {host!r} is unresolvable; allowing through (fail-open, not an SSRF)")
             return
         candidates = []
         for info in infos:
@@ -97,6 +98,7 @@ def _validate_caldav_host(host: str) -> None:
             except ValueError:
                 continue
         if not candidates:
+            logger.debug(f"CalDAV host {host!r} resolved to no usable A/AAAA records; allowing through (fail-open)")
             return
     for ip in candidates:
         message = _classify_caldav_ip(ip)

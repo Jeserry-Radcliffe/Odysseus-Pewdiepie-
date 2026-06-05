@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import socket
 import sys
 import types
@@ -153,14 +154,20 @@ def test_validate_caldav_url_rejects_hostname_resolving_to_rfc1918_unless_allowe
     )
 
 
-def test_validate_caldav_url_fails_open_on_unresolvable_host(monkeypatch):
+def test_validate_caldav_url_fails_open_on_unresolvable_host(monkeypatch, caplog):
     # An unresolvable host is not an SSRF (the request just won't connect), so
     # it must NOT be rejected — that would break legit momentarily-down servers.
+    # The fail-open is logged at DEBUG so an operator can trace it after the fact.
     def boom(host, *args, **kwargs):
         raise socket.gaierror("name resolution failed")
 
     monkeypatch.setattr(caldav_sync.socket, "getaddrinfo", boom)
-    assert (
-        caldav_sync.validate_caldav_url("https://nonexistent.invalid/dav")
-        == "https://nonexistent.invalid/dav"
-    )
+    with caplog.at_level(logging.DEBUG, logger="src.caldav_sync"):
+        assert (
+            caldav_sync.validate_caldav_url("https://nonexistent.invalid/dav")
+            == "https://nonexistent.invalid/dav"
+        )
+    assert any(
+        "unresolvable" in r.getMessage() and "nonexistent.invalid" in r.getMessage()
+        for r in caplog.records
+    ), "fail-open on an unresolvable CalDAV host must be logged for traceability"
