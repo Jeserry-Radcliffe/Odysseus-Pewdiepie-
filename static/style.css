@@ -3824,12 +3824,30 @@ body.bg-pattern-sparkles {
     pre.pre-compact .edit-code.bottom,
     pre.pre-compact .run-code.bottom { top: auto; bottom: 3px; }
 
-    /* Touch devices: no hover, so always show copy/run/edit buttons */
-    @media (hover: none) {
-      pre .copy-code { opacity:0.7; }
-      pre .edit-code { opacity:0.7; }
-      pre .run-code { opacity:0.7; }
+/* Touch devices: no hover, so always show copy/run/edit buttons */
+@media (hover: none) {
+    pre .copy-code, pre .edit-code, pre .run-code {
+        opacity: 0.7;
     }
+}
+
+/* Ensure action buttons don't break layout or flicker during re-renders */
+pre .copy-code, pre .edit-code, pre .run-code {
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease, visibility 0.2s ease;
+}
+
+pre:hover .copy-code, pre:hover .edit-code, pre:hover .run-code {
+    visibility: visible;
+    opacity: 0.7;
+    pointer-events: auto;
+}
+
+pre .copy-code:hover, pre .edit-code:hover, pre .run-code:hover {
+    opacity: 1;
+}
 
     /* Code runner output panel */
     .code-runner-output {
