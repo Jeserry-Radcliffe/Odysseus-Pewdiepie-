@@ -642,6 +642,194 @@ def _split_bg_marker(content: str):
     return False, content
 
 
+async def _tool_read_file(content: str, ctx: dict) -> dict:
+    workspace = ctx.get("workspace")
+    # Args: plain path on line 1 (back-compat) OR JSON
+    # {path, offset?, limit?} where offset/limit are a 1-based line range.
+    raw_path, offset, limit = content.split("\n", 1)[0].strip(), 0, 0
+    _stripped = content.strip()
+    if _stripped.startswith("{"):
+        try:
+            _a = json.loads(_stripped)
+            raw_path = str(_a.get("path", "")).strip()
+            offset = int(_a.get("offset") or 0)
+            limit = int(_a.get("limit") or 0)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+    try:
+        path = (_resolve_tool_path_in_workspace(workspace, raw_path)
+                if workspace else _resolve_tool_path(raw_path))
+    except ValueError as e:
+        return {"error": f"read_file: {e}", "exit_code": 1}
+    try:
+        # Run blocking read in a thread to keep the loop responsive.
+        def _read():
+            if offset > 0 or limit > 0:
+                # Line-range read: slice [offset, offset+limit).
+                start = max(offset, 1)
+                out, n, budget = [], 0, MAX_READ_CHARS
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    for i, line in enumerate(f, 1):
+                        if i < start:
+                            continue
+                        if limit > 0 and n >= limit:
+                            break
+                        out.append(line)
+                        n += 1
+                        budget -= len(line)
+                        if budget <= 0:
+                            out.append(f"\n... [truncated at {MAX_READ_CHARS} chars]")
+                            break
+                return "".join(out)
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read(MAX_READ_CHARS + 1)
+        data = await asyncio.to_thread(_read)
+    except FileNotFoundError:
+        return {"error": f"read_file: {path}: not found", "exit_code": 1}
+    except PermissionError:
+        return {"error": f"read_file: {path}: permission denied", "exit_code": 1}
+    except IsADirectoryError:
+        return {"error": f"read_file: {path}: is a directory (use ls)", "exit_code": 1}
+    except OSError as e:
+        return {"error": f"read_file: {path}: {e}", "exit_code": 1}
+    if not (offset > 0 or limit > 0) and len(data) > MAX_READ_CHARS:
+        data = data[:MAX_READ_CHARS] + f"\n... [truncated at {MAX_READ_CHARS} chars]"
+    return {"output": data, "exit_code": 0}
+
+
+async def _tool_python(content: str, ctx: dict) -> dict:
+    progress_cb = ctx.get("progress_cb")
+    workspace = ctx.get("workspace")
+    _subproc_env = ctx.get("subproc_env")
+    # Run user code in a subprocess so an infinite loop or crash
+    # can't take the whole server down. -I = isolated mode (skip
+    # user site, no PYTHONPATH inheritance) for hygiene.
+    proc = await asyncio.create_subprocess_exec(
+        # Use the running interpreter — there is no `python3.exe` on
+        # Windows, which made the agent's `python` tool fail there.
+        (sys.executable or "python"), "-I", "-c", content,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=_subproc_env,
+        cwd=workspace or _AGENT_WORKDIR,
+    )
+    stdout, stderr, rc, timed_out = await _run_subprocess_streaming(
+        proc,
+        timeout=DEFAULT_PYTHON_TIMEOUT,
+        progress_cb=progress_cb,
+    )
+    if timed_out:
+        return {"error": f"python: timed out after {DEFAULT_PYTHON_TIMEOUT}s — process killed", "exit_code": 124, "stdout": _truncate(stdout, MAX_OUTPUT_CHARS), "stderr": _truncate(stderr, MAX_OUTPUT_CHARS)}
+    output = stdout.rstrip()
+    err = stderr.rstrip()
+    if err:
+        output = (output + "\nSTDERR: " + err).strip() if output else "STDERR: " + err
+    output = _truncate(output, MAX_OUTPUT_CHARS)
+    return {"output": output or "(no output)", "exit_code": rc or 0}
+
+
+async def _tool_bash(content: str, ctx: dict) -> dict:
+    progress_cb = ctx.get("progress_cb")
+    workspace = ctx.get("workspace")
+    _subproc_env = ctx.get("subproc_env")
+    proc = await asyncio.create_subprocess_shell(
+        content,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=_subproc_env,
+        cwd=workspace or _AGENT_WORKDIR,
+    )
+    stdout, stderr, rc, timed_out = await _run_subprocess_streaming(
+        proc,
+        timeout=DEFAULT_BASH_TIMEOUT,
+        progress_cb=progress_cb,
+    )
+    if timed_out:
+        return {"error": f"bash: timed out after {DEFAULT_BASH_TIMEOUT}s — process killed", "exit_code": 124, "stdout": _truncate(stdout, MAX_OUTPUT_CHARS), "stderr": _truncate(stderr, MAX_OUTPUT_CHARS)}
+    output = stdout.rstrip()
+    err = stderr.rstrip()
+    if err:
+        output = (output + "\nSTDERR: " + err).strip() if output else "STDERR: " + err
+    output = _truncate(output, MAX_OUTPUT_CHARS)
+    return {"output": output or "(no output)", "exit_code": rc or 0}
+
+
+async def _tool_write_file(content: str, ctx: dict) -> dict:
+    workspace = ctx.get("workspace")
+    lines = content.split("\n", 1)
+    raw_path = lines[0].strip()
+    body = lines[1] if len(lines) > 1 else ""
+    try:
+        path = (_resolve_tool_path_in_workspace(workspace, raw_path)
+                if workspace else _resolve_tool_path(raw_path))
+    except ValueError as e:
+        return {"error": f"write_file: {e}", "exit_code": 1}
+    try:
+        def _write():
+            # Capture prior content (best-effort, text) so we can show a
+            # before/after diff. Missing/binary file → treat as empty.
+            old = ""
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    old = f.read()
+            except (FileNotFoundError, IsADirectoryError, UnicodeDecodeError, OSError):
+                old = ""
+            d = os.path.dirname(path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(body)
+            return old, len(body)
+        old_content, size = await asyncio.to_thread(_write)
+    except PermissionError:
+        return {"error": f"write_file: {path}: permission denied", "exit_code": 1}
+    except OSError as e:
+        return {"error": f"write_file: {path}: {e}", "exit_code": 1}
+    diff = _unified_diff(old_content, body, path)
+    result = {"output": f"Wrote {size} bytes to {path}", "exit_code": 0}
+    if diff:
+        result["diff"] = diff
+    return result
+
+
+TOOL_REGISTRY = {
+    "python": _tool_python,
+    "read_file": _tool_read_file,
+    "bash": _tool_bash,
+    "write_file": _tool_write_file,
+}
+
+async def _tool_python(content: str, ctx: dict) -> dict:
+    progress_cb = ctx.get("progress_cb")
+    workspace = ctx.get("workspace")
+    _subproc_env = ctx.get("subproc_env")
+    # Run user code in a subprocess so an infinite loop or crash
+    # can't take the whole server down. -I = isolated mode (skip
+    # user site, no PYTHONPATH inheritance) for hygiene.
+    proc = await asyncio.create_subprocess_exec(
+        # Use the running interpreter — there is no `python3.exe` on
+        # Windows, which made the agent's `python` tool fail there.
+        (sys.executable or "python"), "-I", "-c", content,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=_subproc_env,
+        cwd=workspace or _AGENT_WORKDIR,
+    )
+    stdout, stderr, rc, timed_out = await _run_subprocess_streaming(
+        proc,
+        timeout=DEFAULT_PYTHON_TIMEOUT,
+        progress_cb=progress_cb,
+    )
+    if timed_out:
+        return {"error": f"python: timed out after {DEFAULT_PYTHON_TIMEOUT}s — process killed", "exit_code": 124, "stdout": _truncate(stdout, MAX_OUTPUT_CHARS), "stderr": _truncate(stderr, MAX_OUTPUT_CHARS)}
+    output = stdout.rstrip()
+    err = stderr.rstrip()
+    if err:
+        output = (output + "\nSTDERR: " + err).strip() if output else "STDERR: " + err
+    output = _truncate(output, MAX_OUTPUT_CHARS)
+    return {"output": output or "(no output)", "exit_code": rc or 0}
+
+
 async def _direct_fallback(
     tool: str,
     content: str,
@@ -674,143 +862,14 @@ async def _direct_fallback(
     }
 
     try:
-        if tool == "bash":
-            proc = await asyncio.create_subprocess_shell(
-                content,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=_subproc_env,
-                cwd=workspace or _AGENT_WORKDIR,
-            )
-            stdout, stderr, rc, timed_out = await _run_subprocess_streaming(
-                proc,
-                timeout=DEFAULT_BASH_TIMEOUT,
-                progress_cb=progress_cb,
-            )
-            if timed_out:
-                return {"error": f"bash: timed out after {DEFAULT_BASH_TIMEOUT}s — process killed", "exit_code": 124, "stdout": _truncate(stdout, MAX_OUTPUT_CHARS), "stderr": _truncate(stderr, MAX_OUTPUT_CHARS)}
-            output = stdout.rstrip()
-            err = stderr.rstrip()
-            if err:
-                output = (output + "\nSTDERR: " + err).strip() if output else "STDERR: " + err
-            output = _truncate(output, MAX_OUTPUT_CHARS)
-            return {"output": output or "(no output)", "exit_code": rc or 0}
+        ctx = {
+            "progress_cb": progress_cb,
+            "workspace": workspace,
+            "subproc_env": _subproc_env,
+        }
 
-        if tool == "python":
-            # Run user code in a subprocess so an infinite loop or crash
-            # can't take the whole server down. -I = isolated mode (skip
-            # user site, no PYTHONPATH inheritance) for hygiene.
-            proc = await asyncio.create_subprocess_exec(
-                # Use the running interpreter — there is no `python3.exe` on
-                # Windows, which made the agent's `python` tool fail there.
-                (sys.executable or "python"), "-I", "-c", content,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=_subproc_env,
-                cwd=workspace or _AGENT_WORKDIR,
-            )
-            stdout, stderr, rc, timed_out = await _run_subprocess_streaming(
-                proc,
-                timeout=DEFAULT_PYTHON_TIMEOUT,
-                progress_cb=progress_cb,
-            )
-            if timed_out:
-                return {"error": f"python: timed out after {DEFAULT_PYTHON_TIMEOUT}s — process killed", "exit_code": 124, "stdout": _truncate(stdout, MAX_OUTPUT_CHARS), "stderr": _truncate(stderr, MAX_OUTPUT_CHARS)}
-            output = stdout.rstrip()
-            err = stderr.rstrip()
-            if err:
-                output = (output + "\nSTDERR: " + err).strip() if output else "STDERR: " + err
-            output = _truncate(output, MAX_OUTPUT_CHARS)
-            return {"output": output or "(no output)", "exit_code": rc or 0}
-
-        if tool == "read_file":
-            # Args: plain path on line 1 (back-compat) OR JSON
-            # {path, offset?, limit?} where offset/limit are a 1-based line range.
-            raw_path, offset, limit = content.split("\n", 1)[0].strip(), 0, 0
-            _stripped = content.strip()
-            if _stripped.startswith("{"):
-                try:
-                    _a = json.loads(_stripped)
-                    raw_path = str(_a.get("path", "")).strip()
-                    offset = int(_a.get("offset") or 0)
-                    limit = int(_a.get("limit") or 0)
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    pass
-            try:
-                path = (_resolve_tool_path_in_workspace(workspace, raw_path)
-                        if workspace else _resolve_tool_path(raw_path))
-            except ValueError as e:
-                return {"error": f"read_file: {e}", "exit_code": 1}
-            try:
-                # Run blocking read in a thread to keep the loop responsive.
-                def _read():
-                    if offset > 0 or limit > 0:
-                        # Line-range read: slice [offset, offset+limit).
-                        start = max(offset, 1)
-                        out, n, budget = [], 0, MAX_READ_CHARS
-                        with open(path, "r", encoding="utf-8", errors="replace") as f:
-                            for i, line in enumerate(f, 1):
-                                if i < start:
-                                    continue
-                                if limit > 0 and n >= limit:
-                                    break
-                                out.append(line)
-                                n += 1
-                                budget -= len(line)
-                                if budget <= 0:
-                                    out.append(f"\n... [truncated at {MAX_READ_CHARS} chars]")
-                                    break
-                        return "".join(out)
-                    with open(path, "r", encoding="utf-8", errors="replace") as f:
-                        return f.read(MAX_READ_CHARS + 1)
-                data = await asyncio.to_thread(_read)
-            except FileNotFoundError:
-                return {"error": f"read_file: {path}: not found", "exit_code": 1}
-            except PermissionError:
-                return {"error": f"read_file: {path}: permission denied", "exit_code": 1}
-            except IsADirectoryError:
-                return {"error": f"read_file: {path}: is a directory (use ls)", "exit_code": 1}
-            except OSError as e:
-                return {"error": f"read_file: {path}: {e}", "exit_code": 1}
-            if not (offset > 0 or limit > 0) and len(data) > MAX_READ_CHARS:
-                data = data[:MAX_READ_CHARS] + f"\n... [truncated at {MAX_READ_CHARS} chars]"
-            return {"output": data, "exit_code": 0}
-
-        if tool == "write_file":
-            lines = content.split("\n", 1)
-            raw_path = lines[0].strip()
-            body = lines[1] if len(lines) > 1 else ""
-            try:
-                path = (_resolve_tool_path_in_workspace(workspace, raw_path)
-                        if workspace else _resolve_tool_path(raw_path))
-            except ValueError as e:
-                return {"error": f"write_file: {e}", "exit_code": 1}
-            try:
-                def _write():
-                    # Capture prior content (best-effort, text) so we can show a
-                    # before/after diff. Missing/binary file → treat as empty.
-                    old = ""
-                    try:
-                        with open(path, "r", encoding="utf-8") as f:
-                            old = f.read()
-                    except (FileNotFoundError, IsADirectoryError, UnicodeDecodeError, OSError):
-                        old = ""
-                    d = os.path.dirname(path)
-                    if d:
-                        os.makedirs(d, exist_ok=True)
-                    with open(path, "w", encoding="utf-8") as f:
-                        f.write(body)
-                    return old, len(body)
-                old_content, size = await asyncio.to_thread(_write)
-            except PermissionError:
-                return {"error": f"write_file: {path}: permission denied", "exit_code": 1}
-            except OSError as e:
-                return {"error": f"write_file: {path}: {e}", "exit_code": 1}
-            diff = _unified_diff(old_content, body, path)
-            result = {"output": f"Wrote {size} bytes to {path}", "exit_code": 0}
-            if diff:
-                result["diff"] = diff
-            return result
+        if tool in TOOL_REGISTRY:
+            return await TOOL_REGISTRY[tool](content, ctx)
 
         if tool == "grep":
             # Args (JSON): {pattern, path?, glob?, ignore_case?, max_results?}.
